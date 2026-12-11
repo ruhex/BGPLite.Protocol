@@ -69,6 +69,7 @@ public class ProtocolPublicApiTests
         "BGPLite.Protocol.Session.Ipv6SuppressionReason",
         "BGPLite.Protocol.Session.NullBgpSessionDiagnostics",
         "BGPLite.Protocol.Session.NullBgpSessionHandler",
+        "BGPLite.Protocol.Session.OutboundReconcileResult",
         "BGPLite.Protocol.Session.OutboundSendResult",
         "BGPLite.Protocol.Session.OutboundWithdrawResult",
         "BGPLite.Protocol.Session.OversizeUpdateDrop",

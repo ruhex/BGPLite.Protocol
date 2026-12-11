@@ -37,8 +37,13 @@ public sealed record OutboundSendResult(
     Ipv6SuppressionReason V6SuppressionReason,
     IReadOnlyList<OversizeUpdateDrop> OversizeDrops);
 
-/// <summary>Outcome of <see cref="BgpOutboundUpdateWriter.WithdrawAllAsync"/>.</summary>
+/// <summary>Outcome of <see cref="BgpOutboundUpdateWriter.WithdrawAllAsync"/> or <see cref="BgpOutboundUpdateWriter.WithdrawPrefixesAsync"/>.</summary>
 public readonly record struct OutboundWithdrawResult(int PrefixesWithdrawn, int UpdatesSent);
+
+/// <summary>Outcome of <see cref="BgpOutboundUpdateWriter.ReconcileAnnouncementsAsync"/>.</summary>
+public sealed record OutboundReconcileResult(
+    OutboundWithdrawResult Withdrawn,
+    OutboundSendResult Announced);
 
 /// <summary>
 /// Protocol-level outbound UPDATE framer and wire mirror over <see cref="BgpFrameChannel"/>.
@@ -52,7 +57,7 @@ public sealed class BgpOutboundUpdateWriter
     public const int MaxNlriPerUpdate = 100;
 
     private readonly BgpFrameChannel _channel;
-    private readonly List<IpPrefix> _advertisedPrefixes = [];
+    private readonly Dictionary<IpPrefix, AdvertisedRouteState> _advertised = [];
     private int _advertisedCount;
 
     /// <summary>Creates an outbound UPDATE writer bound to <paramref name="channel"/>.</summary>
@@ -68,31 +73,53 @@ public sealed class BgpOutboundUpdateWriter
     /// <summary>
     /// Withdraws every currently advertised prefix in bounded classic-IPv4 and MP_UNREACH-IPv6
     /// batches and clears the wire mirror. Callers must serialize concurrent calls against
-    /// <see cref="SendAnnouncementsAsync"/>.
+    /// <see cref="SendAnnouncementsAsync"/> and <see cref="ReconcileAnnouncementsAsync"/>.
     /// </summary>
-    public async Task<OutboundWithdrawResult> WithdrawAllAsync(Action? onUpdateSent = null)
+    public Task<OutboundWithdrawResult> WithdrawAllAsync(Action? onUpdateSent = null)
     {
-        var count = _advertisedPrefixes.Count;
-        if (count == 0)
+        if (_advertised.Count == 0)
+            return Task.FromResult(new OutboundWithdrawResult(0, 0));
+        return WithdrawPrefixesAsync([.. _advertised.Keys], onUpdateSent);
+    }
+
+    /// <summary>
+    /// Withdraws only those prefixes in <paramref name="prefixes"/> that are currently mirrored as
+    /// advertised on the wire, in bounded classic-IPv4 and MP_UNREACH-IPv6 batches, removing each
+    /// prefix from the wire mirror only after its UPDATE write succeeds.
+    /// </summary>
+    public async Task<OutboundWithdrawResult> WithdrawPrefixesAsync(
+        IReadOnlyList<IpPrefix> prefixes,
+        Action? onUpdateSent = null)
+    {
+        ArgumentNullException.ThrowIfNull(prefixes);
+        if (prefixes.Count == 0 || _advertised.Count == 0)
+            return new OutboundWithdrawResult(0, 0);
+
+        var seen = new HashSet<IpPrefix>(prefixes.Count);
+        var v4 = new List<IpPrefix>();
+        var v6 = new List<IpPrefix>();
+        foreach (var p in prefixes)
+        {
+            if (!_advertised.ContainsKey(p) || !seen.Add(p))
+                continue;
+            if (p.IsIpv4)
+                v4.Add(p);
+            else
+                v6.Add(p);
+        }
+
+        if (v4.Count == 0 && v6.Count == 0)
             return new OutboundWithdrawResult(0, 0);
 
         var withdrawnCount = 0;
         var updatesSent = 0;
         var aborted = false;
-        var withdrawnSet = new HashSet<IpPrefix>(count);
-        var batch = new List<IpPrefix>(Math.Min(MaxNlriPerUpdate, count));
 
         // IPv4 withdrawals ride the classic WITHDRAWN ROUTES field (RFC 4271 §4.3).
-        for (var i = 0; i < count && !aborted; i += MaxNlriPerUpdate)
+        for (var i = 0; i < v4.Count && !aborted; i += MaxNlriPerUpdate)
         {
-            batch.Clear();
-            var end = Math.Min(i + MaxNlriPerUpdate, count);
-            for (var j = i; j < end; j++)
-                if (_advertisedPrefixes[j].IsIpv4)
-                    batch.Add(_advertisedPrefixes[j]);
-            if (batch.Count == 0)
-                continue;
-
+            var len = Math.Min(MaxNlriPerUpdate, v4.Count - i);
+            var batch = v4.GetRange(i, len);
             var update = new BgpUpdateMessage
             {
                 WithdrawnRoutes = batch,
@@ -106,23 +133,18 @@ public sealed class BgpOutboundUpdateWriter
             }
 
             foreach (var p in batch)
-                withdrawnSet.Add(p);
+                _advertised.Remove(p);
+            Volatile.Write(ref _advertisedCount, _advertised.Count);
             withdrawnCount += batch.Count;
             updatesSent++;
             onUpdateSent?.Invoke();
         }
 
         // IPv6 withdrawals ride MP_UNREACH_NLRI (RFC 4760 §7).
-        for (var i = 0; i < count && !aborted; i += MaxNlriPerUpdate)
+        for (var i = 0; i < v6.Count && !aborted; i += MaxNlriPerUpdate)
         {
-            batch.Clear();
-            var end = Math.Min(i + MaxNlriPerUpdate, count);
-            for (var j = i; j < end; j++)
-                if (!_advertisedPrefixes[j].IsIpv4)
-                    batch.Add(_advertisedPrefixes[j]);
-            if (batch.Count == 0)
-                continue;
-
+            var len = Math.Min(MaxNlriPerUpdate, v6.Count - i);
+            var batch = v6.GetRange(i, len);
             var update = new BgpUpdateMessage
             {
                 WithdrawnRoutes = [],
@@ -136,23 +158,114 @@ public sealed class BgpOutboundUpdateWriter
             }
 
             foreach (var p in batch)
-                withdrawnSet.Add(p);
+                _advertised.Remove(p);
+            Volatile.Write(ref _advertisedCount, _advertised.Count);
             withdrawnCount += batch.Count;
             updatesSent++;
             onUpdateSent?.Invoke();
         }
 
-        if (!aborted)
+        return new OutboundWithdrawResult(withdrawnCount, updatesSent);
+    }
+
+    /// <summary>
+    /// Incrementally reconciles the peer's wire mirror to match <paramref name="desiredRoutes"/>:
+    /// withdraws only prefixes that disappeared (or became suppressed), and announces only prefixes
+    /// that are new or whose next-hop/communities changed (RFC 4271 implicit replacement). When
+    /// <paramref name="forceReadvertiseAll"/> is <c>true</c> (e.g. RFC 2918 ROUTE-REFRESH),
+    /// withdraws removed prefixes and re-announces every desired route.
+    /// </summary>
+    public async Task<OutboundReconcileResult> ReconcileAnnouncementsAsync(
+        uint localAsn,
+        bool localFourByteAsn,
+        uint nextHopV4,
+        UInt128? nextHopV6,
+        bool peerMpIpv6Unicast,
+        IReadOnlyList<BgpOutboundRoute> desiredRoutes,
+        bool forceReadvertiseAll = false,
+        CancellationToken stopSendingToken = default,
+        Action? onUpdateSent = null)
+    {
+        ArgumentNullException.ThrowIfNull(desiredRoutes);
+
+        var suppressedV6Count = 0;
+        var v6SuppressionReason = Ipv6SuppressionReason.None;
+        var desiredByPrefix = new Dictionary<IpPrefix, BgpOutboundRoute>(desiredRoutes.Count);
+
+        foreach (var route in desiredRoutes)
         {
-            _advertisedPrefixes.Clear();
-        }
-        else if (withdrawnSet.Count > 0)
-        {
-            _advertisedPrefixes.RemoveAll(p => withdrawnSet.Contains(p));
+            if (!route.Prefix.IsIpv4)
+            {
+                if (!peerMpIpv6Unicast)
+                {
+                    suppressedV6Count++;
+                    v6SuppressionReason = Ipv6SuppressionReason.NotNegotiated;
+                    continue;
+                }
+                if (!nextHopV6.HasValue)
+                {
+                    suppressedV6Count++;
+                    v6SuppressionReason = Ipv6SuppressionReason.MissingNextHop;
+                    continue;
+                }
+            }
+            desiredByPrefix[route.Prefix] = route;
         }
 
-        Volatile.Write(ref _advertisedCount, _advertisedPrefixes.Count);
-        return new OutboundWithdrawResult(withdrawnCount, updatesSent);
+        var toWithdraw = new List<IpPrefix>();
+        foreach (var advertisedPrefix in _advertised.Keys)
+        {
+            if (!desiredByPrefix.ContainsKey(advertisedPrefix))
+                toWithdraw.Add(advertisedPrefix);
+        }
+
+        var effectiveV6NextHop = nextHopV6 ?? 0;
+        var toAnnounce = new List<BgpOutboundRoute>();
+        foreach (var route in desiredByPrefix.Values)
+        {
+            if (forceReadvertiseAll)
+            {
+                toAnnounce.Add(route);
+                continue;
+            }
+
+            var expectedV4Nh = route.Prefix.IsIpv4 ? nextHopV4 : 0u;
+            var expectedV6Nh = route.Prefix.IsIpv4 ? (UInt128)0 : effectiveV6NextHop;
+            if (!_advertised.TryGetValue(route.Prefix, out var prev)
+                || !prev.Matches(expectedV4Nh, expectedV6Nh, route.Communities, route.LargeCommunities))
+            {
+                toAnnounce.Add(route);
+            }
+        }
+
+        var withdrawn = toWithdraw.Count > 0 && !stopSendingToken.IsCancellationRequested
+            ? await WithdrawPrefixesAsync(toWithdraw, onUpdateSent)
+            : new OutboundWithdrawResult(0, 0);
+
+        OutboundSendResult announced;
+        if (toAnnounce.Count > 0 && !stopSendingToken.IsCancellationRequested)
+        {
+            var sent = await SendAnnouncementsAsync(
+                localAsn,
+                localFourByteAsn,
+                nextHopV4,
+                nextHopV6,
+                peerMpIpv6Unicast,
+                toAnnounce,
+                stopSendingToken,
+                onUpdateSent);
+            announced = sent with
+            {
+                SuppressedV6Count = suppressedV6Count,
+                V6SuppressionReason = v6SuppressionReason,
+            };
+        }
+        else
+        {
+            announced = new OutboundSendResult(0, 0, suppressedV6Count, v6SuppressionReason, []);
+        }
+
+        return new OutboundReconcileResult(withdrawn, announced);
     }
 
     /// <summary>
@@ -197,7 +310,7 @@ public sealed class BgpOutboundUpdateWriter
             v6Routes.Clear();
         }
 
-        _advertisedPrefixes.EnsureCapacity(_advertisedPrefixes.Count + v4Routes.Count + v6Routes.Count);
+        _advertised.EnsureCapacity(_advertised.Count + v4Routes.Count + v6Routes.Count);
 
         var prefixesSent = 0;
         var updatesSent = 0;
@@ -249,7 +362,7 @@ public sealed class BgpOutboundUpdateWriter
             updatesSent += batchUpdates;
         }
 
-        Volatile.Write(ref _advertisedCount, _advertisedPrefixes.Count);
+        Volatile.Write(ref _advertisedCount, _advertised.Count);
 
         return new OutboundSendResult(
             prefixesSent,
@@ -307,7 +420,15 @@ public sealed class BgpOutboundUpdateWriter
             foreach (var r in groupRoutes)
                 nlri.Add(r.Prefix);
 
-            var (sent, drop) = await SendUpdateBatchAsync(attrs, nlri, mpReach: null, onUpdateSent);
+            var (sent, drop) = await SendUpdateBatchAsync(
+                attrs,
+                nlri,
+                mpReach: null,
+                nextHopV4: nextHop,
+                nextHopV6: 0,
+                groupRoutes[0].Communities,
+                groupRoutes[0].LargeCommunities,
+                onUpdateSent);
             if (drop is { } oversize)
             {
                 oversizeDrops.Add(oversize);
@@ -346,7 +467,14 @@ public sealed class BgpOutboundUpdateWriter
 
             attrs = UpdateCodec.WithMpReachV6Attribute(attrs, nextHop6, nlri);
             var (sent, drop) = await SendUpdateBatchAsync(
-                attrs, [], mpReach: new MpReachCodec.MpReachV6(nextHop6, nlri), onUpdateSent);
+                attrs,
+                [],
+                mpReach: new MpReachCodec.MpReachV6(nextHop6, nlri),
+                nextHopV4: 0,
+                nextHopV6: nextHop6,
+                groupRoutes[0].Communities,
+                groupRoutes[0].LargeCommunities,
+                onUpdateSent);
             if (drop is { } oversize)
             {
                 oversizeDrops.Add(oversize);
@@ -365,6 +493,10 @@ public sealed class BgpOutboundUpdateWriter
         List<PathAttribute> attrs,
         List<IpPrefix> nlri,
         MpReachCodec.MpReachV6? mpReach,
+        uint nextHopV4,
+        UInt128 nextHopV6,
+        IReadOnlyList<uint> communities,
+        IReadOnlyList<(uint Global, uint Local1, uint Local2)> largeCommunities,
         Action? onUpdateSent)
     {
         var update = new BgpUpdateMessage
@@ -383,20 +515,43 @@ public sealed class BgpOutboundUpdateWriter
         if (!await _channel.SendMessageAsync(update))
             return (false, null);
 
+        var state = new AdvertisedRouteState(
+            nextHopV4,
+            nextHopV6,
+            communities.Count == 0 ? [] : [.. communities],
+            largeCommunities.Count == 0 ? [] : [.. largeCommunities]);
+
         if (mpReach is { } reach)
         {
             foreach (var p in reach.Prefixes)
-                _advertisedPrefixes.Add(p);
+                _advertised[p] = state;
         }
         else
         {
             foreach (var p in nlri)
-                _advertisedPrefixes.Add(p);
+                _advertised[p] = state;
         }
 
-        Volatile.Write(ref _advertisedCount, _advertisedPrefixes.Count);
+        Volatile.Write(ref _advertisedCount, _advertised.Count);
         onUpdateSent?.Invoke();
         return (true, null);
+    }
+
+    private readonly record struct AdvertisedRouteState(
+        uint NextHopV4,
+        UInt128 NextHopV6,
+        uint[] Communities,
+        (uint Global, uint Local1, uint Local2)[] LargeCommunities)
+    {
+        public bool Matches(
+            uint nextHopV4,
+            UInt128 nextHopV6,
+            IReadOnlyList<uint> communities,
+            IReadOnlyList<(uint Global, uint Local1, uint Local2)> largeCommunities) =>
+            NextHopV4 == nextHopV4
+            && NextHopV6 == nextHopV6
+            && CommunitySetComparer.Instance.Equals(Communities, communities)
+            && LargeCommunitySetComparer.Instance.Equals(LargeCommunities, largeCommunities);
     }
 
     internal static List<List<BgpOutboundRoute>> GroupByCommunitySet(IReadOnlyList<BgpOutboundRoute> routes)

@@ -248,6 +248,12 @@ public sealed class BgpProtocolSession : IDisposable
     public Task<OutboundWithdrawResult> WithdrawAllAsync(Action? onUpdateSent = null) =>
         _outboundWriter.WithdrawAllAsync(onUpdateSent);
 
+    /// <summary>Withdraws only the specified subset of currently mirrored advertised prefixes.</summary>
+    public Task<OutboundWithdrawResult> WithdrawPrefixesAsync(
+        IReadOnlyList<IpPrefix> prefixes,
+        Action? onUpdateSent = null) =>
+        _outboundWriter.WithdrawPrefixesAsync(prefixes, onUpdateSent);
+
     /// <summary>Encodes and transmits announcements using the negotiated session parameters.</summary>
     public Task<OutboundSendResult> SendAnnouncementsAsync(
         uint nextHopV4,
@@ -264,6 +270,32 @@ public sealed class BgpProtocolSession : IDisposable
             nextHopV6,
             neg.RemoteMpIpv6Unicast,
             routes,
+            stopToken,
+            onUpdateSent);
+    }
+
+    /// <summary>
+    /// Incrementally reconciles the session's advertised wire mirror to match <paramref name="desiredRoutes"/>,
+    /// withdrawing only removed prefixes and announcing only new or attribute-changed prefixes
+    /// (or all desired routes when <paramref name="forceReadvertiseAll"/> is <c>true</c>).
+    /// </summary>
+    public Task<OutboundReconcileResult> ReconcileAnnouncementsAsync(
+        uint nextHopV4,
+        UInt128? nextHopV6,
+        IReadOnlyList<BgpOutboundRoute> desiredRoutes,
+        bool forceReadvertiseAll = false,
+        Action? onUpdateSent = null)
+    {
+        var neg = _negotiation ?? throw new InvalidOperationException("Cannot reconcile routes before OPEN negotiation.");
+        var stopToken = TryGetSessionToken(out var token) ? token : new CancellationToken(canceled: true);
+        return _outboundWriter.ReconcileAnnouncementsAsync(
+            _options.LocalAsn,
+            neg.LocalFourByteAsn,
+            nextHopV4,
+            nextHopV6,
+            neg.RemoteMpIpv6Unicast,
+            desiredRoutes,
+            forceReadvertiseAll,
             stopToken,
             onUpdateSent);
     }

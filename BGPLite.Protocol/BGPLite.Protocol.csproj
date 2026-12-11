@@ -8,7 +8,7 @@
     <Deterministic>true</Deterministic>
 
     <PackageId>BGPLite.Protocol</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Authors>Mikhail Movchan</Authors>
     <Description>Zero-dependency, BCL-only BGP-4 protocol library for .NET — RFC 4271/4760/5492/6793/7606/8092 wire codecs, OPEN negotiation, passive session FSM engine, and transport abstractions.</Description>
     <PackageTags>bgp;bgp4;networking;routing;rfc4271;rfc7606;protocol</PackageTags>
