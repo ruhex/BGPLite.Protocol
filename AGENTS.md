@@ -159,4 +159,6 @@ All bytes arriving from `IBgpConnection` or passed to parsers are untrusted netw
 - [ ] Does every protocol error path emit the exact RFC error code/subcode (and at most one NOTIFICATION per teardown)?
 - [ ] Does `treat-as-withdraw` apply to the entire UPDATE (including mixed classic + MP NLRI)?
 - [ ] Are concurrent `Dispose()`, cancellation, and timer ticks race-free and leak-free?
+- [ ] If any precondition or return-value contract tightened (e.g. `BuildLocalOpen`, `Send*` returning `0`/`false`), are XML docs and callers/tests updated so downstream consumers cannot silently violate it or log unsent writes as sent?
+- [ ] Does every `catch` in touched or extracted code either log/propagate or explicitly document why silence is safe, and do refactored test helpers assert on the actual emitted/wire artifact?
 - [ ] Do `dotnet build -c Release`, `dotnet test -c Release`, `dotnet pack -c Release`, and `dotnet format` all succeed cleanly?
