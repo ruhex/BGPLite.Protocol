@@ -1,8 +1,20 @@
 # BGPLite.Protocol
 
+[![NuGet](https://img.shields.io/nuget/v/BGPLite.Protocol.svg)](https://www.nuget.org/packages/BGPLite.Protocol)
+[![CI](https://github.com/ruhex/BGPLite.Protocol/actions/workflows/ci.yml/badge.svg)](https://github.com/ruhex/BGPLite.Protocol/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Zero-dependency, BCL-only BGP-4 protocol library for .NET (`net10.0`).
 
 `BGPLite.Protocol` provides the BGP-4 wire codecs, OPEN/capability negotiation, RFC 7606 error handling, a reusable passive session FSM engine, and transport abstractions with **zero external NuGet dependencies**.
+
+## Installation
+
+```bash
+dotnet add package BGPLite.Protocol
+```
+
+NuGet package: https://www.nuget.org/packages/BGPLite.Protocol
 
 ## Supported RFCs
 

@@ -4,6 +4,14 @@ Zero-dependency, BCL-only BGP-4 protocol library for .NET (`net10.0`).
 
 `BGPLite.Protocol` implements the BGP-4 wire protocol, capability/OPEN negotiation, RFC 7606 error handling, a reusable passive session FSM engine, and transport abstractions without taking any third-party NuGet dependencies (no logging, DI, hosting, or database packages).
 
+## Installation
+
+```bash
+dotnet add package BGPLite.Protocol
+```
+
+Source repository: https://github.com/ruhex/BGPLite.Protocol
+
 ## Supported RFCs
 
 - **RFC 4271** — BGP-4 base protocol (OPEN, UPDATE, KEEPALIVE, NOTIFICATION, Hold/Keepalive timers, FSM)
