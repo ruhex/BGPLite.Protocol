@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   publish:
@@ -35,15 +36,20 @@ jobs:
       - name: Pack
         run: dotnet pack BGPLite.Protocol/BGPLite.Protocol.csproj -c Release --no-build -p:Version=${{ steps.version.outputs.value }} -o ./artifacts
 
+      - name: NuGet Login (Trusted Publishing)
+        if: ${{ vars.NUGET_USER != '' }}
+        id: nuget-login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Push to NuGet.org
-        env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        if: ${{ vars.NUGET_USER != '' }}
         run: |
-          if [ -n "$NUGET_API_KEY" ]; then
-            dotnet nuget push ./artifacts/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
-          else
-            echo "NUGET_API_KEY secret is not configured; skipping NuGet.org push."
-          fi
+          dotnet nuget push ./artifacts/*.nupkg \
+            --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" \
+            --source https://api.nuget.org/v3/index.json \
+            --skip-duplicate
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
