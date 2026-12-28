@@ -135,7 +135,19 @@ public static class BgpMessageWriter
     private static int WriteUpdate(BgpUpdateMessage msg, Span<byte> buffer)
     {
         var effectiveAttrs = MaterializeUpdateAttributes(msg);
-        var payloadSize = 2 + GetNlriLength(msg.WithdrawnRoutes) + 2 + GetAttributesLength(effectiveAttrs) + GetNlriLength(msg.Nlri);
+        // Validate reserved flag bits on ALL attributes BEFORE writing to buffer so a rejected
+        // attribute leaves the caller's span untouched.
+        foreach (var attr in effectiveAttrs)
+        {
+            if ((attr.Flags & BgpConstants.Attribute.FlagReservedMask) != 0)
+                throw new ArgumentOutOfRangeException(nameof(msg), attr.Flags,
+                    $"Path attribute reserved flag bits 0x{BgpConstants.Attribute.FlagReservedMask:X2} must be zero (RFC 4271 §4.3).");
+        }
+
+        var withdrawnLen = GetNlriLength(msg.WithdrawnRoutes);
+        var attrsLen = GetAttributesLength(effectiveAttrs);
+        var nlriLen = GetNlriLength(msg.Nlri);
+        var payloadSize = 2 + withdrawnLen + 2 + attrsLen + nlriLen;
         var totalLength = BgpConstants.MessageHeaderSize + payloadSize;
 
         WriteHeader(BgpMessageType.Update, totalLength, buffer);
@@ -143,20 +155,17 @@ public static class BgpMessageWriter
         var p = BgpConstants.MessageHeaderSize;
 
         // Withdrawn routes
-        var withdrawnLen = GetNlriLength(msg.WithdrawnRoutes);
         BinaryPrimitives.WriteUInt16BigEndian(buffer[p..], (ushort)withdrawnLen);
         p += 2;
         foreach (var w in msg.WithdrawnRoutes)
             p += PrefixCodec.Encode(w, buffer[p..]);
 
-        // Path attributes. Ascending type-code order is an implementation invariant (D15) —
-        // RFC 4271 does NOT require attributes to be ordered. LINQ OrderBy is stable, so equal
-        // type codes keep their caller-supplied relative order.
-        var attrs = effectiveAttrs.Count > 1
-            ? [.. effectiveAttrs.OrderBy(static a => a.TypeCode)]
-            : effectiveAttrs;
+        // Path attributes in ascending type-code order (D15). Fast-path skips OrderBy allocation
+        // when already sorted (the common case for UpdateCodec builders).
+        var attrs = IsSortedByTypeCode(effectiveAttrs)
+            ? effectiveAttrs
+            : [.. effectiveAttrs.OrderBy(static a => a.TypeCode)];
 
-        var attrsLen = GetAttributesLength(attrs);
         BinaryPrimitives.WriteUInt16BigEndian(buffer[p..], (ushort)attrsLen);
         p += 2;
         foreach (var attr in attrs)
@@ -167,6 +176,16 @@ public static class BgpMessageWriter
             p += PrefixCodec.Encode(nlri, buffer[p..]);
 
         return totalLength;
+    }
+
+    private static bool IsSortedByTypeCode(List<PathAttribute> attributes)
+    {
+        for (var i = 1; i < attributes.Count; i++)
+        {
+            if (attributes[i].TypeCode < attributes[i - 1].TypeCode)
+                return false;
+        }
+        return true;
     }
 
     private static int GetUpdatePayloadSize(BgpUpdateMessage msg) =>

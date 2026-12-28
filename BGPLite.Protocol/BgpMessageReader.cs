@@ -325,24 +325,34 @@ public static class BgpMessageReader
             }
         }
 
+        BgpParseException? deferredUnsupportedMp = null;
         if (rawMpReachData is not null)
         {
-            var reachIsV4 = ScopeMpValueOrThrow(rawMpReachData);
             try
             {
-                if (reachIsV4)
-                    mpReachV4 = MpReachCodec.DecodeMpReachV4(rawMpReachData);
-                else
-                    mpReachV6 = MpReachCodec.DecodeMpReachV6(rawMpReachData);
+                var reachIsV4 = ScopeMpValueOrThrow(rawMpReachData);
+                try
+                {
+                    if (reachIsV4)
+                        mpReachV4 = MpReachCodec.DecodeMpReachV4(rawMpReachData);
+                    else
+                        mpReachV6 = MpReachCodec.DecodeMpReachV6(rawMpReachData);
+                }
+                catch (BgpParseException ex)
+                {
+                    throw new BgpMpParseException(
+                        ex.Message,
+                        reachIsV4 ? BgpConstants.Afi.IPv4 : BgpConstants.Afi.IPv6,
+                        BgpConstants.Safi.Unicast,
+                        ex.SubErrorCode,
+                        ex);
+                }
             }
-            catch (BgpParseException ex)
+            catch (BgpParseException ex) when (ex.ErrorKind == BgpProtocolErrorKind.UnsupportedMpAddressFamily)
             {
-                throw new BgpMpParseException(
-                    ex.Message,
-                    reachIsV4 ? BgpConstants.Afi.IPv4 : BgpConstants.Afi.IPv6,
-                    BgpConstants.Safi.Unicast,
-                    ex.SubErrorCode,
-                    ex);
+                // Defer unsupported-family discard until MP_UNREACH_NLRI is also checked so an
+                // unsupported MP_REACH never masks a mandatory session-reset error in MP_UNREACH.
+                deferredUnsupportedMp = ex;
             }
         }
 
@@ -366,6 +376,9 @@ public static class BgpMessageReader
                     ex);
             }
         }
+
+        if (deferredUnsupportedMp is not null)
+            throw deferredUnsupportedMp;
 
         var nlri = new List<IpPrefix>();
         while (offset < payload.Length)
