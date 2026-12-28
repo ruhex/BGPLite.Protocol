@@ -148,10 +148,12 @@ public sealed class BgpProtocolSession : IDisposable
                 _options.HoldTimeSeconds,
                 _options.Capabilities,
                 remoteOpen);
+            if (!await _channel.SendMessageAsync(localOpen))
+                return;
             _diagnostics.OnOpenSent(localOpen);
-            await _channel.SendMessageAsync(localOpen);
 
-            await _channel.SendMessageAsync(BgpKeepaliveMessage.Instance);
+            if (!await _channel.SendMessageAsync(BgpKeepaliveMessage.Instance))
+                return;
             _diagnostics.OnKeepaliveSent(openConfirm: true);
 
             TransitionTo(BgpFsmState.OpenConfirm);
@@ -188,11 +190,7 @@ public sealed class BgpProtocolSession : IDisposable
             TransitionTo(BgpFsmState.Established);
             _diagnostics.OnSessionEstablished(_remoteAsn);
 
-            await _handler.OnEstablishedAsync(ctx, linkedCts.Token);
-
-            var initialAdvertisement = _handler.StartInitialAdvertisementAsync(ctx, linkedCts.Token);
-            Volatile.Write(ref _initialAdvertisementTask, initialAdvertisement);
-            await RunEstablishedAsync(ctx, linkedCts.Token, initialAdvertisement);
+            await RunEstablishedAsync(ctx, linkedCts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -216,8 +214,9 @@ public sealed class BgpProtocolSession : IDisposable
         catch (IOException ex)
         {
             _diagnostics.OnPeerClosed(_state, ex);
-            await TrySendLatchedNotificationAsync(
-                TeardownReason.LocalCease, BgpConstants.Error.Cease, BgpConstants.SubError.Unspecific);
+            // Transport is already broken/closed — latch PeerClosed so finally does not block
+            // trying to write a Cease NOTIFICATION onto a dead socket.
+            Interlocked.CompareExchange(ref _teardownReason, (int)TeardownReason.PeerClosed, (int)TeardownReason.None);
         }
         catch (Exception ex)
         {
@@ -451,23 +450,25 @@ public sealed class BgpProtocolSession : IDisposable
         }
     }
 
-    private async Task RunEstablishedAsync(BgpSessionContext ctx, CancellationToken cancellationToken, Task initialAdvertisement)
+    private async Task RunEstablishedAsync(BgpSessionContext ctx, CancellationToken cancellationToken)
     {
-        var preReadReady = _handler.OnBeforeReadLoopStartAsync(ctx, cancellationToken);
-
         if (_negotiation!.NegotiatedHoldTime == 0)
         {
-            await preReadReady;
+            await _handler.OnEstablishedAsync(ctx, cancellationToken);
+            var initialAdvertisement0 = _handler.StartInitialAdvertisementAsync(ctx, cancellationToken);
+            Volatile.Write(ref _initialAdvertisementTask, initialAdvertisement0);
+
+            await _handler.OnBeforeReadLoopStartAsync(ctx, cancellationToken);
             var readTask = ReadLoopAsync(cancellationToken);
-            if (await Task.WhenAny(readTask, initialAdvertisement) == initialAdvertisement)
+            if (await Task.WhenAny(readTask, initialAdvertisement0) == initialAdvertisement0)
             {
-                if (!initialAdvertisement.IsCompletedSuccessfully)
-                    await PropagateInitialFaultAsync(initialAdvertisement, readTask, null);
+                if (!initialAdvertisement0.IsCompletedSuccessfully)
+                    await PropagateInitialFaultAsync(initialAdvertisement0, readTask, null);
             }
             else
             {
                 await CancelSessionCtsAsync();
-                await AwaitInitialAdvertisementAsync(initialAdvertisement);
+                await AwaitInitialAdvertisementAsync(initialAdvertisement0);
             }
             await readTask;
             await CancelSessionCtsAsync();
@@ -476,31 +477,44 @@ public sealed class BgpProtocolSession : IDisposable
 
         Interlocked.Exchange(ref _lastReceivedTicks, _timeProvider.GetUtcNow().Ticks);
 
-        using var keepaliveTimer = new PeriodicTimer(_negotiation.KeepAliveInterval, _timeProvider);
-        var keepaliveLoop = HoldTimerLoopAsync(keepaliveTimer, cancellationToken);
-        await preReadReady;
-        var readLoop = ReadLoopAsync(cancellationToken);
-
-        if (await Task.WhenAny(readLoop, keepaliveLoop, initialAdvertisement) == initialAdvertisement)
-        {
-            if (!initialAdvertisement.IsCompletedSuccessfully)
-                await PropagateInitialFaultAsync(initialAdvertisement, readLoop, keepaliveLoop);
-            await Task.WhenAny(readLoop, keepaliveLoop);
-        }
-
-        await CancelSessionCtsAsync();
-
-        await AwaitInitialAdvertisementAsync(initialAdvertisement);
+        // Start HoldTimerLoopAsync BEFORE OnEstablishedAsync / OnBeforeReadLoopStartAsync so a
+        // slow consumer DB upsert cannot starve KEEPALIVEs when negotiated HoldTime is short (e.g. 3s).
+        var keepaliveLoop = HoldTimerLoopAsync(cancellationToken);
+        Task initialAdvertisement = Task.CompletedTask;
         ExceptionDispatchInfo? readFault = null;
         try
         {
-            await AwaitLoopTaskAsync(readLoop, "read");
+            await _handler.OnEstablishedAsync(ctx, cancellationToken);
+            initialAdvertisement = _handler.StartInitialAdvertisementAsync(ctx, cancellationToken);
+            Volatile.Write(ref _initialAdvertisementTask, initialAdvertisement);
+
+            await _handler.OnBeforeReadLoopStartAsync(ctx, cancellationToken);
+            var readLoop = ReadLoopAsync(cancellationToken);
+
+            if (await Task.WhenAny(readLoop, keepaliveLoop, initialAdvertisement) == initialAdvertisement)
+            {
+                if (!initialAdvertisement.IsCompletedSuccessfully)
+                    await PropagateInitialFaultAsync(initialAdvertisement, readLoop, keepaliveLoop);
+                await Task.WhenAny(readLoop, keepaliveLoop);
+            }
+
+            await CancelSessionCtsAsync();
+            await AwaitInitialAdvertisementAsync(initialAdvertisement);
+            try
+            {
+                await AwaitLoopTaskAsync(readLoop, "read");
+            }
+            catch (Exception ex) when (ex is BgpParseException or BgpNotificationException)
+            {
+                readFault = ExceptionDispatchInfo.Capture(ex);
+            }
         }
-        catch (Exception ex) when (ex is BgpParseException or BgpNotificationException)
+        finally
         {
-            readFault = ExceptionDispatchInfo.Capture(ex);
+            await CancelSessionCtsAsync();
+            await AwaitInitialAdvertisementAsync(initialAdvertisement);
+            await AwaitLoopTaskAsync(keepaliveLoop, "keepalive");
         }
-        await AwaitLoopTaskAsync(keepaliveLoop, "keepalive");
         readFault?.Throw();
     }
 
@@ -522,6 +536,7 @@ public sealed class BgpProtocolSession : IDisposable
             catch (IOException ex)
             {
                 _diagnostics.OnPeerClosed(BgpFsmState.Established, ex);
+                Interlocked.CompareExchange(ref _teardownReason, (int)TeardownReason.PeerClosed, (int)TeardownReason.None);
                 return;
             }
             catch (BgpParseException ex) when (ex.ErrorCode == BgpConstants.Error.OpenMessageError)
@@ -554,10 +569,11 @@ public sealed class BgpProtocolSession : IDisposable
                     continue;
                 }
 
+                var resetSubCode = BgpConstants.SubError.MalformedAttributeList;
                 _diagnostics.OnMpSessionReset(
-                    ex.Afi, ex.Safi, mpError.ErrorCode, mpError.SubErrorCode, ex.Message);
+                    ex.Afi, ex.Safi, mpError.ErrorCode, resetSubCode, ex.Message);
                 await TrySendEstablishedNotificationAsync(
-                    TeardownReason.LocalCease, BgpConstants.Error.UpdateMessageError, BgpConstants.SubError.MalformedAttributeList);
+                    TeardownReason.LocalCease, BgpConstants.Error.UpdateMessageError, resetSubCode);
                 return;
             }
             catch (BgpParseException ex) when (ex.SessionResetRequired)
@@ -606,15 +622,25 @@ public sealed class BgpProtocolSession : IDisposable
                 return;
             }
 
-            Interlocked.Exchange(ref _lastReceivedTicks, _timeProvider.GetUtcNow().Ticks);
-
             switch (message)
             {
                 case BgpUpdateMessage update:
-                    await HandleInboundUpdateAsync(update, cancellationToken);
+                    Interlocked.Exchange(ref _lastReceivedTicks, _timeProvider.GetUtcNow().Ticks);
+                    try
+                    {
+                        await HandleInboundUpdateAsync(update, cancellationToken);
+                    }
+                    catch (BgpNotificationException ex)
+                    {
+                        _diagnostics.OnProtocolError(ex.ErrorCode, ex.SubErrorCode, ex.Message, ex);
+                        await TrySendEstablishedNotificationAsync(
+                            TeardownReason.LocalCease, ex.ErrorCode, ex.SubErrorCode, ex.NotificationData);
+                        return;
+                    }
                     break;
 
                 case BgpKeepaliveMessage:
+                    Interlocked.Exchange(ref _lastReceivedTicks, _timeProvider.GetUtcNow().Ticks);
                     _diagnostics.OnKeepaliveReceived();
                     break;
 
@@ -665,8 +691,17 @@ public sealed class BgpProtocolSession : IDisposable
             }
             catch (BgpNotificationException ex) when (ex.ErrorCode == BgpConstants.Error.UpdateMessageError && !ex.SessionResetRequired)
             {
+                var errCtx = new BgpProtocolErrorContext(
+                    BgpProtocolErrorKind.MalformedPathAttribute,
+                    ex.ErrorCode,
+                    ex.SubErrorCode,
+                    RfcRecommendedAction: BgpProtocolErrorAction.TreatAsWithdraw,
+                    Detail: ex.Message);
+                if (_options.ErrorPolicy.Decide(in errCtx) == BgpProtocolErrorAction.SessionReset)
+                    throw;
+
                 var treatAsWithdrawn = CollectAnnouncementPrefixes(update.Nlri, mpReachV4, mpReachV6);
-                var explicitWithdrawals = CollectExplicitWithdrawals(update.WithdrawnRoutes, update.MpUnreachV4, update.MpUnreachV6);
+                var explicitWithdrawals = CollectExplicitWithdrawals(update.WithdrawnRoutes, mpUnreachV4, mpUnreachV6);
                 await _handler.OnTreatAsWithdrawAsync(ctx, treatAsWithdrawn, explicitWithdrawals, ex, ct);
                 _diagnostics.OnUpdateRejected(ex.ErrorCode, ex.SubErrorCode, ex.Message);
                 return;
@@ -687,7 +722,7 @@ public sealed class BgpProtocolSession : IDisposable
                     // announced NLRI (classic + MP_REACH) are treated as withdrawn and all explicit
                     // withdrawals (classic + MP_UNREACH) still apply.
                     var treatAsWithdrawn = CollectAnnouncementPrefixes(update.Nlri, reach4, mpReachV6);
-                    var explicitWithdrawals = CollectExplicitWithdrawals(update.WithdrawnRoutes, update.MpUnreachV4, update.MpUnreachV6);
+                    var explicitWithdrawals = CollectExplicitWithdrawals(update.WithdrawnRoutes, mpUnreachV4, mpUnreachV6);
                     await _handler.OnTreatAsWithdrawAsync(ctx, treatAsWithdrawn, explicitWithdrawals, ex, ct);
                     _diagnostics.OnUpdateRejected(ex.ErrorCode, ex.SubErrorCode, ex.Message);
                     return;
@@ -754,13 +789,26 @@ public sealed class BgpProtocolSession : IDisposable
         await _handler.OnRouteRefreshRequestedAsync(CurrentContext(), refresh.Afi, refresh.Safi, ct);
     }
 
-    private async Task HoldTimerLoopAsync(PeriodicTimer timer, CancellationToken cancellationToken)
+    private async Task HoldTimerLoopAsync(CancellationToken cancellationToken)
     {
         var holdTime = TimeSpan.FromSeconds(_negotiation!.NegotiatedHoldTime);
-        while (await timer.WaitForNextTickAsync(cancellationToken))
+        var keepAliveInterval = _negotiation.KeepAliveInterval;
+        var nextKeepaliveTicks = _timeProvider.GetUtcNow().Ticks + keepAliveInterval.Ticks;
+
+        while (!cancellationToken.IsCancellationRequested)
         {
+            var nowTicks = _timeProvider.GetUtcNow().Ticks;
+            var holdDeadlineTicks = Interlocked.Read(ref _lastReceivedTicks) + holdTime.Ticks;
+            var targetTicks = Math.Min(nextKeepaliveTicks, holdDeadlineTicks);
+            var waitTicks = targetTicks - nowTicks;
+
+            if (waitTicks > 0)
+                await Task.Delay(TimeSpan.FromTicks(waitTicks), _timeProvider, cancellationToken);
+
             Interlocked.Increment(ref _keepAliveLoopTicks);
-            if (_timeProvider.GetUtcNow().Ticks - Interlocked.Read(ref _lastReceivedTicks) >= holdTime.Ticks)
+            nowTicks = _timeProvider.GetUtcNow().Ticks;
+
+            if (nowTicks - Interlocked.Read(ref _lastReceivedTicks) >= holdTime.Ticks)
             {
                 _diagnostics.OnHoldTimerExpired(BgpFsmState.Established, holdTime);
                 await TrySendEstablishedNotificationAsync(
@@ -768,18 +816,22 @@ public sealed class BgpProtocolSession : IDisposable
                 return;
             }
 
-            try
+            if (nowTicks >= nextKeepaliveTicks)
             {
-                await _channel.SendMessageAsync(BgpKeepaliveMessage.Instance);
-            }
-            catch (IOException ex)
-            {
-                _diagnostics.OnKeepaliveSendFailed(ex);
-                Interlocked.CompareExchange(ref _teardownReason, (int)TeardownReason.LocalCease, (int)TeardownReason.None);
-                return;
-            }
+                try
+                {
+                    if (await _channel.SendMessageAsync(BgpKeepaliveMessage.Instance))
+                        _diagnostics.OnKeepaliveSent(openConfirm: false);
+                }
+                catch (IOException ex)
+                {
+                    _diagnostics.OnKeepaliveSendFailed(ex);
+                    Interlocked.CompareExchange(ref _teardownReason, (int)TeardownReason.LocalCease, (int)TeardownReason.None);
+                    return;
+                }
 
-            _diagnostics.OnKeepaliveSent(openConfirm: false);
+                nextKeepaliveTicks = nowTicks + keepAliveInterval.Ticks;
+            }
         }
     }
 
@@ -789,8 +841,7 @@ public sealed class BgpProtocolSession : IDisposable
         if (Interlocked.CompareExchange(ref _teardownReason, (int)reason, (int)TeardownReason.None) != (int)TeardownReason.None)
             return;
 
-        try { await SendNotificationAsync(errorCode, subErrorCode, data, default); }
-        catch { /* best-effort — partial write counts per RFC 4271 §8.1 */ }
+        await SendBestEffortNotificationAsync(errorCode, subErrorCode, data);
     }
 
     private async Task TrySendEstablishedNotificationAsync(
@@ -800,7 +851,15 @@ public sealed class BgpProtocolSession : IDisposable
             return;
 
         await StopInitialAdvertisementAsync();
-        try { await SendNotificationAsync(errorCode, subErrorCode, data, default); }
+        await SendBestEffortNotificationAsync(errorCode, subErrorCode, data);
+    }
+
+    private async Task SendBestEffortNotificationAsync(byte errorCode, byte subErrorCode, byte[]? data)
+    {
+        using var notifyCts = _options.TerminalNotificationTimeout > TimeSpan.Zero
+            ? new CancellationTokenSource(_options.TerminalNotificationTimeout, _timeProvider)
+            : null;
+        try { await SendNotificationAsync(errorCode, subErrorCode, data, notifyCts?.Token ?? default); }
         catch { /* best-effort — partial write counts per RFC 4271 §8.1 */ }
     }
 
@@ -825,7 +884,10 @@ public sealed class BgpProtocolSession : IDisposable
         var dump = Volatile.Read(ref _initialAdvertisementTask);
         if (dump is null || dump.IsCompleted)
             return;
-        await Task.WhenAny(dump, Task.Delay(_options.StopInitialAdvertisementBudget));
+        try { await dump.WaitAsync(_options.StopInitialAdvertisementBudget, _timeProvider); }
+        catch (TimeoutException) { }
+        catch (OperationCanceledException) { }
+        catch { /* initial dump fault observed by RunEstablishedAsync */ }
     }
 
     private async Task PropagateInitialFaultAsync(Task initialAdvertisement, Task readLoop, Task? keepaliveLoop)
@@ -917,4 +979,7 @@ internal enum TeardownReason
 
     /// <summary>Silent close: Graceful-Restart-aware shutdown or session replacement — emit none.</summary>
     SilentClose,
+
+    /// <summary>Underlying TCP connection already closed/faulted — do not attempt to write a Cease.</summary>
+    PeerClosed,
 }

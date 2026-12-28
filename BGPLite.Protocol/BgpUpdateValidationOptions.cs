@@ -6,12 +6,13 @@ namespace BGPLite.Protocol;
 /// </summary>
 public sealed record BgpUpdateValidationOptions(
     BgpSessionRole Role = BgpSessionRole.External,
-    bool RejectAsTransInAs4Path = true,
-    bool SessionResetOnUnrecognizedWellKnown = false)
+    bool RejectAsTransInAs4Path = false,
+    bool SessionResetOnUnrecognizedWellKnown = true)
 {
     /// <summary>
-    /// Default eBGP validation profile (rejects empty AS_PATH on eBGP, rejects AS_TRANS inside
-    /// AS4_PATH, and treats unrecognized well-known attributes as treat-as-withdraw).
+    /// Strict RFC 4271 / RFC 6793 / RFC 7606 default validation profile (rejects empty AS_PATH on
+    /// eBGP, permits AS_TRANS inside AS4_PATH, and flags unrecognized well-known attributes as
+    /// requiring a session reset).
     /// </summary>
     public static BgpUpdateValidationOptions Default { get; } = new();
 

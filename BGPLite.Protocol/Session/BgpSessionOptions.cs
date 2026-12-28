@@ -37,6 +37,9 @@ public sealed record BgpSessionOptions
     /// <summary>Maximum wait for an in-flight initial advertisement to stop before sending a terminal NOTIFICATION.</summary>
     public TimeSpan StopInitialAdvertisementBudget { get; init; } = TimeSpan.FromSeconds(2);
 
+    /// <summary>Maximum wait for a best-effort terminal NOTIFICATION write so a stalled peer cannot pin teardown.</summary>
+    public TimeSpan TerminalNotificationTimeout { get; init; } = TimeSpan.FromSeconds(3);
+
     /// <summary>Optional expected remote ASN; <c>null</c> accepts any valid non-zero ASN.</summary>
     public uint? ExpectedRemoteAsn { get; init; }
 
