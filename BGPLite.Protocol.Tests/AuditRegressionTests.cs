@@ -222,4 +222,27 @@ public class AuditRegressionTests
         Assert.Equal(BgpFsmState.Idle, session.State);
         Assert.DoesNotContain(conn.Sent.Select(f => BgpMessageReader.ReadMessage(f)), m => m is BgpNotificationMessage);
     }
+
+    [Fact]
+    public async Task OutboundUpdateWriter_ReclaimsInternedStatesOnReplaceAndWithdraw()
+    {
+        var conn = new ScriptedConnection();
+        using var channel = new BgpFrameChannel(conn);
+        var writer = new BgpOutboundUpdateWriter(channel);
+        var prefix = new IpPrefix(0x0A000000u, 8, isIpv4: true);
+
+        for (uint c = 1; c <= 20; c++)
+        {
+            await writer.ReconcileAnnouncementsAsync(
+                65001, true, LocalRouterId, null, false,
+                [new BgpOutboundRoute(prefix, [c], [])],
+                forceReadvertiseAll: false,
+                CancellationToken.None);
+            Assert.Equal(1, writer.InternedStateCount);
+        }
+
+        await writer.WithdrawAllAsync();
+        Assert.Equal(0, writer.AdvertisedPrefixCount);
+        Assert.Equal(0, writer.InternedStateCount);
+    }
 }

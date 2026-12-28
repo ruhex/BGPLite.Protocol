@@ -183,6 +183,12 @@ public sealed class BgpFrameChannel : IDisposable
     }
 
     /// <summary>
+    /// Fences all future outbound writes without waiting on the send lock (used when a terminal
+    /// NOTIFICATION times out waiting on a stuck write so no subsequent frames can slip onto the wire).
+    /// </summary>
+    internal void FenceOutboundWrites() => Volatile.Write(ref _terminalNotificationSent, 1);
+
+    /// <summary>
     /// Signals any writers currently queued on the send lock to unwind before cancelling session
     /// tokens and closing the underlying connection.
     /// </summary>
