@@ -57,10 +57,12 @@ public sealed class BgpOutboundUpdateWriter
     public const int MaxNlriPerUpdate = 100;
 
     private readonly BgpFrameChannel _channel;
-    // Wire mirror maps each advertised prefix to an interned state ID instead of storing a full
-    // AdvertisedRouteState + duplicated uint[] arrays per prefix/batch (saves ~60-70% RAM at scale).
+    // Wire mirror maps each advertised prefix to a ref-counted interned state ID instead of storing
+    // a full AdvertisedRouteState + duplicated uint[] arrays per prefix/batch (saves ~60-70% RAM at
+    // scale while reclaiming state entries when all referencing prefixes are withdrawn or replaced).
     private readonly Dictionary<IpPrefix, int> _advertised = [];
-    private readonly List<AdvertisedRouteState> _states = [];
+    private readonly List<(AdvertisedRouteState State, int RefCount)> _states = [];
+    private readonly Stack<int> _freeStateIds = [];
     private readonly Dictionary<AdvertisedRouteState, int> _stateIndex = new(AdvertisedRouteStateComparer.Instance);
     private int _advertisedCount;
 
@@ -146,7 +148,7 @@ public sealed class BgpOutboundUpdateWriter
             }
 
             foreach (var p in batch)
-                _advertised.Remove(p);
+                RemoveAdvertisedState(p);
             Volatile.Write(ref _advertisedCount, _advertised.Count);
             withdrawnCount += batch.Count;
             updatesSent++;
@@ -171,7 +173,7 @@ public sealed class BgpOutboundUpdateWriter
             }
 
             foreach (var p in batch)
-                _advertised.Remove(p);
+                RemoveAdvertisedState(p);
             Volatile.Write(ref _advertisedCount, _advertised.Count);
             withdrawnCount += batch.Count;
             updatesSent++;
@@ -245,7 +247,7 @@ public sealed class BgpOutboundUpdateWriter
             var expectedV4Nh = route.Prefix.IsIpv4 ? nextHopV4 : 0u;
             var expectedV6Nh = route.Prefix.IsIpv4 ? (UInt128)0 : effectiveV6NextHop;
             if (!_advertised.TryGetValue(route.Prefix, out var prevStateId)
-                || !_states[prevStateId].Matches(expectedV4Nh, expectedV6Nh, route.Communities, route.LargeCommunities))
+                || !_states[prevStateId].State.Matches(expectedV4Nh, expectedV6Nh, route.Communities, route.LargeCommunities))
             {
                 toAnnounce.Add(route);
             }
@@ -602,17 +604,54 @@ public sealed class BgpOutboundUpdateWriter
         if (mpReach is { } reach)
         {
             foreach (var p in reach.Prefixes)
-                _advertised[p] = stateId;
+                SetAdvertisedState(p, stateId);
         }
         else
         {
             foreach (var p in nlri)
-                _advertised[p] = stateId;
+                SetAdvertisedState(p, stateId);
         }
 
         Volatile.Write(ref _advertisedCount, _advertised.Count);
         onUpdateSent?.Invoke();
         return (true, null);
+    }
+
+    internal int InternedStateCount => _stateIndex.Count;
+
+    private void SetAdvertisedState(IpPrefix prefix, int stateId)
+    {
+        if (_advertised.TryGetValue(prefix, out var oldId))
+        {
+            if (oldId == stateId) return;
+            ReleaseStateRef(oldId);
+        }
+
+        _advertised[prefix] = stateId;
+        var entry = _states[stateId];
+        _states[stateId] = (entry.State, entry.RefCount + 1);
+    }
+
+    private void RemoveAdvertisedState(IpPrefix prefix)
+    {
+        if (_advertised.Remove(prefix, out var oldId))
+            ReleaseStateRef(oldId);
+    }
+
+    private void ReleaseStateRef(int stateId)
+    {
+        var entry = _states[stateId];
+        var nextCount = entry.RefCount - 1;
+        if (nextCount <= 0)
+        {
+            _stateIndex.Remove(entry.State);
+            _states[stateId] = default;
+            _freeStateIds.Push(stateId);
+        }
+        else
+        {
+            _states[stateId] = (entry.State, nextCount);
+        }
     }
 
     private int InternState(
@@ -635,8 +674,19 @@ public sealed class BgpOutboundUpdateWriter
             nextHopV6,
             communities.Count == 0 ? [] : [.. communities],
             largeCommunities.Count == 0 ? [] : [.. largeCommunities]);
-        var id = _states.Count;
-        _states.Add(owned);
+
+        int id;
+        if (_freeStateIds.Count > 0)
+        {
+            id = _freeStateIds.Pop();
+            _states[id] = (owned, 0);
+        }
+        else
+        {
+            id = _states.Count;
+            _states.Add((owned, 0));
+        }
+
         _stateIndex[owned] = id;
         return id;
     }
