@@ -139,6 +139,13 @@ public static class OpenNegotiator
         if (open.Asn == 0 || remoteAsn == 0)
             throw new BgpNotificationException(BgpConstants.Error.OpenMessageError, BgpConstants.SubError.BadPeerAs, "Invalid peer AS: 0 (RFC 7607)");
 
+        // RFC 6793 §4.1: AS_TRANS (23456) is reserved solely as a 2-octet placeholder when a
+        // 4-octet ASN capability (code 65) carries the true ASN; without cap 65 it is invalid.
+        if (open.Asn == BgpConstants.AsPath.AsTrans && !remoteFourByteAsn)
+            throw new BgpNotificationException(
+                BgpConstants.Error.OpenMessageError, BgpConstants.SubError.BadPeerAs,
+                $"Invalid peer AS: AS_TRANS ({BgpConstants.AsPath.AsTrans}) without 4-octet ASN capability (RFC 6793 §4.1)");
+
         if (expectedRemoteAsn.HasValue && remoteAsn != expectedRemoteAsn.Value)
             throw new BgpNotificationException(BgpConstants.Error.OpenMessageError, BgpConstants.SubError.BadPeerAs, $"Unexpected ASN: expected {expectedRemoteAsn}, got {remoteAsn}");
 
@@ -201,6 +208,9 @@ public static class OpenNegotiator
         if (localAsn == BgpConstants.AsPath.AsTrans)
             throw new ArgumentOutOfRangeException(nameof(localAsn), localAsn,
                 "AS_TRANS (23456) is reserved and cannot be used as a local ASN (RFC 6793 §4.1).");
+        if (!IsValidBgpIdentifier(localRouterId))
+            throw new ArgumentOutOfRangeException(nameof(localRouterId), localRouterId,
+                "Local BGP Identifier must be a valid unicast IPv4 address (RFC 4271 §6.2).");
         if (localHoldTime is 1 or 2)
             throw new ArgumentOutOfRangeException(nameof(localHoldTime), localHoldTime,
                 "Local hold time must be 0 (disabled) or at least 3 seconds (RFC 4271 §4.2).");

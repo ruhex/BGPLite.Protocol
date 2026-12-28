@@ -8,7 +8,7 @@ public static class CapabilityHelper
     {
         foreach (var cap in open.Capabilities)
         {
-            if (cap.Code == BgpConstants.Capability.FourOctetAsn && cap.Data.Length >= 4)
+            if (cap.Code == BgpConstants.Capability.FourOctetAsn && cap.Data.Length == 4)
                 return BinaryPrimitives.ReadUInt32BigEndian(cap.Data);
         }
         return null;
@@ -18,7 +18,7 @@ public static class CapabilityHelper
     {
         foreach (var cap in open.Capabilities)
         {
-            if (cap.Code == BgpConstants.Capability.RouteRefresh)
+            if (cap.Code == BgpConstants.Capability.RouteRefresh && cap.Data.Length == 0)
                 return true;
         }
         return false;
@@ -31,7 +31,7 @@ public static class CapabilityHelper
         foreach (var cap in open.Capabilities)
         {
             if (cap.Code == BgpConstants.Capability.Multiprotocol &&
-                cap.Data.Length >= 4 &&
+                cap.Data.Length == 4 &&
                 BinaryPrimitives.ReadUInt16BigEndian(cap.Data) == BgpConstants.Afi.IPv6 &&
                 cap.Data[3] == BgpConstants.Safi.Unicast)
                 return true;
@@ -44,7 +44,7 @@ public static class CapabilityHelper
         foreach (var cap in open.Capabilities)
         {
             if (cap.Code == BgpConstants.Capability.Multiprotocol &&
-                cap.Data.Length >= 4 &&
+                cap.Data.Length == 4 &&
                 BinaryPrimitives.ReadUInt16BigEndian(cap.Data) == BgpConstants.Afi.IPv4 &&
                 cap.Data[3] == BgpConstants.Safi.Unicast)
                 return true;
