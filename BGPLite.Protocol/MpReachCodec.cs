@@ -177,8 +177,7 @@ public static class MpReachCodec
         buffer[1] = (byte)AfiIpv6;
         buffer[2] = SafiUnicast;
         buffer[3] = 16;                                   // next-hop length: global only
-        for (var i = 0; i < 16; i++)
-            buffer[4 + i] = (byte)(nextHop >> (120 - i * 8));
+        BinaryPrimitives.WriteUInt128BigEndian(buffer.AsSpan(4, 16), nextHop);
         // buffer[20] = reserved 0x00
         var offset = 21;
         foreach (var p in prefixes)
@@ -216,9 +215,7 @@ public static class MpReachCodec
                 $"Truncated MP_REACH_NLRI next hop: need {nhLength} bytes at offset 4",
                 BgpConstants.Error.UpdateMessageError, BgpConstants.SubError.InvalidNetworkField);
 
-        UInt128 nextHop = 0;
-        for (var i = 0; i < 16; i++)
-            nextHop = (nextHop << 8) | value[4 + i];
+        var nextHop = BinaryPrimitives.ReadUInt128BigEndian(value.Slice(4, 16));
 
         // value[4+nhLength] is the Reserved byte — MUST be 0 per RFC 4760 §4, but tolerated on
         // receive (some implementations send garbage there; it carries no information).

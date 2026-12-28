@@ -77,9 +77,6 @@ public readonly record struct IpPrefix : IComparable<IpPrefix>
         if (IsIpv4)
             return $"{BgpConstants.UintToIPAddress((uint)Address)}/{Length}";
 
-        Span<byte> bytes = stackalloc byte[16];
-        for (var i = 0; i < 16; i++)
-            bytes[i] = (byte)(Address >> (120 - i * 8));
-        return $"{new IPAddress(bytes)}/{Length}";
+        return $"{BgpConstants.FromUInt128(Address, isIpv4: false)}/{Length}";
     }
 }

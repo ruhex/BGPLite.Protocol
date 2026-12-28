@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 
@@ -161,12 +162,17 @@ public static class BgpConstants
         if (address.AddressFamily != AddressFamily.InterNetwork)
             throw new ArgumentException("IPv4 address required", nameof(address));
 
-        var bytes = address.GetAddressBytes();
-        return (uint)(bytes[0] << 24 | bytes[1] << 16 | bytes[2] << 8 | bytes[3]);
+        Span<byte> bytes = stackalloc byte[4];
+        address.TryWriteBytes(bytes, out _);
+        return BinaryPrimitives.ReadUInt32BigEndian(bytes);
     }
 
-    public static IPAddress UintToIPAddress(uint address) =>
-        new([(byte)(address >> 24), (byte)(address >> 16), (byte)(address >> 8), (byte)address]);
+    public static IPAddress UintToIPAddress(uint address)
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes, address);
+        return new IPAddress(bytes);
+    }
 
     // ---- 16-byte-aware (de)serializers -------------------------------------------------
 
@@ -178,18 +184,13 @@ public static class BgpConstants
     {
         ArgumentNullException.ThrowIfNull(address);
 
-        var bytes = address.GetAddressBytes();
-        if (bytes.Length is not 4 and not 16)
-            throw new ArgumentException($"Unsupported address size: {bytes.Length} bytes.", nameof(address));
+        Span<byte> bytes = stackalloc byte[16];
+        if (!address.TryWriteBytes(bytes, out var written) || written is not 4 and not 16)
+            throw new ArgumentException($"Unsupported address size: {written} bytes.", nameof(address));
 
-        UInt128 value = 0;
-        var shift = bytes.Length == 4 ? 96 : 0; // IPv4 → low 32 bits
-        foreach (var b in bytes)
-        {
-            value = (value << 8) | b;
-            _ = shift;
-        }
-        return value;
+        return written == 4
+            ? BinaryPrimitives.ReadUInt32BigEndian(bytes)
+            : BinaryPrimitives.ReadUInt128BigEndian(bytes);
     }
 
     /// <summary>Rebuilds an IP address from the 128-bit form produced by <see cref="ToUInt128"/>.
@@ -206,8 +207,7 @@ public static class BgpConstants
         }
 
         Span<byte> bytes = stackalloc byte[16];
-        for (var i = 0; i < 16; i++)
-            bytes[i] = (byte)(value >> (120 - i * 8));
+        BinaryPrimitives.WriteUInt128BigEndian(bytes, value);
         return new IPAddress(bytes);
     }
 

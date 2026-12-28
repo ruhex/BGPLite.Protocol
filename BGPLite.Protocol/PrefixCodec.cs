@@ -13,7 +13,6 @@ public static class PrefixCodec
     {
         var length = prefix.Length;
         var maxLen = prefix.IsIpv4 ? 32 : 128;
-        var maxBytes = prefix.IsIpv4 ? 4 : 16;
         if (length > maxLen)
             throw new ArgumentOutOfRangeException(nameof(prefix), length,
                 $"{(prefix.IsIpv4 ? "IPv4" : "IPv6")} prefix length must be in 0..{maxLen}.");

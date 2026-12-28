@@ -40,41 +40,64 @@ public static class PrefixCidr
     /// <returns><c>true</c> if the string is a valid CIDR within policy; <c>false</c> otherwise.</returns>
     public static bool TryParse(string? cidr, out IpPrefix prefix, bool allowDefault = false)
     {
+        if (cidr is null)
+        {
+            prefix = default;
+            return false;
+        }
+        return TryParse(cidr.AsSpan(), out prefix, allowDefault);
+    }
+
+    /// <summary>
+    /// Zero-allocation span overload of <see cref="TryParse(string?, out IpPrefix, bool)"/>:
+    /// parses canonical IPv4 directly into a packed <see cref="uint"/> without allocating an
+    /// <see cref="IPAddress"/>, and rejects IPv6 scope IDs and surrounding whitespace.
+    /// </summary>
+    public static bool TryParse(ReadOnlySpan<char> cidr, out IpPrefix prefix, bool allowDefault = false)
+    {
         prefix = default;
 
-        if (string.IsNullOrWhiteSpace(cidr))
+        if (cidr.IsEmpty || char.IsWhiteSpace(cidr[0]) || char.IsWhiteSpace(cidr[^1]))
             return false;
 
         var slash = cidr.IndexOf('/');
         if (slash <= 0 || slash == cidr.Length - 1)
             return false;
 
-        var address = cidr.AsSpan()[..slash];
+        var address = cidr[..slash];
+        var lenSpan = cidr[(slash + 1)..];
+
+        if (TryParseCanonicalIpv4(address, out var ipv4))
+        {
+            if (!byte.TryParse(lenSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var len4) || len4 > 32)
+                return false;
+            if (len4 == 0 && !allowDefault)
+                return false;
+            prefix = new IpPrefix(ipv4, len4);
+            return true;
+        }
+
+        // Fast reject non-canonical IPv4 literals (no ':') before invoking IPAddress.TryParse.
+        if (address.IndexOf(':') < 0)
+            return false;
+
+        // Reject IPv6 zone/scope IDs (%eth0, %1) and surrounding whitespace.
+        if (address.IndexOf('%') >= 0 || char.IsWhiteSpace(address[^1]))
+            return false;
+
         if (!IPAddress.TryParse(address, out var addr))
             return false;
 
-        // IPv4-mapped forms (::ffff:a.b.c.d) are NOT accepted as IPv6 prefixes: they name the
-        // IPv4 address space through the v6 syntax and never appear as a legitimate origin
-        // prefix — rejecting them here matches the NextHopIpv6 config validation.
-        var isIpv4 = addr.AddressFamily == AddressFamily.InterNetwork;
-        var isIpv6 = addr.AddressFamily == AddressFamily.InterNetworkV6 && !addr.IsIPv4MappedToIPv6;
-        if (!isIpv4 && !isIpv6)
+        // IPv4-mapped forms (::ffff:a.b.c.d) are NOT accepted as IPv6 prefixes.
+        if (addr.AddressFamily != AddressFamily.InterNetworkV6 || addr.IsIPv4MappedToIPv6 || addr.ScopeId != 0)
             return false;
 
-        // IPAddress.TryParse ACCEPTED the literal, so a non-canonical IPv4 form has already been
-        // rewritten into a different network by this point — gate it out instead of originating it.
-        if (isIpv4 && !IsCanonicalIpv4(address))
+        if (!byte.TryParse(lenSpan, NumberStyles.None, CultureInfo.InvariantCulture, out var len6) || len6 > 128)
+            return false;
+        if (len6 == 0 && !allowDefault)
             return false;
 
-        var maxLength = isIpv4 ? 32 : 128;
-        if (!byte.TryParse(cidr.AsSpan(slash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var len) || len > maxLength)
-            return false;
-        if (len == 0 && !allowDefault)
-            return false;
-
-        // The IpPrefix constructor canonicalizes: host bits masked to the network address,
-        // family stored explicitly (IPv4 in the low 32 bits, IPv6 as the full 128).
-        prefix = new IpPrefix(BgpConstants.ToUInt128(addr), len, isIpv4);
+        prefix = new IpPrefix(BgpConstants.ToUInt128(addr), len6, isIpv4: false);
         return true;
     }
 
@@ -99,34 +122,63 @@ public static class PrefixCidr
         if (string.IsNullOrWhiteSpace(cidr))
             return false;
 
-        var slash = cidr.IndexOf('/');
-        if (slash <= 0 || slash == cidr.Length - 1)
+        var span = cidr.AsSpan();
+        var slash = span.IndexOf('/');
+        if (slash <= 0 || slash == span.Length - 1)
             return false;
 
-        var address = cidr.AsSpan()[..slash];
-        if (!IPAddress.TryParse(address, out var addr) || addr.AddressFamily != AddressFamily.InterNetwork)
-            return false; // IPv4 only
-
-        // Same gate as the family-aware overload: a non-canonical literal names a different
-        // network than the operator typed, so it must be rejected, not silently rewritten.
-        if (!IsCanonicalIpv4(address))
+        if (!TryParseCanonicalIpv4(span[..slash], out var packed))
             return false;
 
-        if (!byte.TryParse(cidr.AsSpan(slash + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var len))
+        if (!byte.TryParse(span[(slash + 1)..], NumberStyles.None, CultureInfo.InvariantCulture, out var len))
             return false;
 
         var minLen = allowDefault ? 0 : 1;
         if (len < minLen || len > 32)
             return false;
 
-        var packed = BgpConstants.IPAddressToUint(addr);
-        // Mask host bits to the network address. For /0 (allowDefault) the shift would be <<32,
-        // which is UB-adjacent in C# (shifts are masked to 5 bits → <<0); handle it explicitly so
-        // the masked value is 0 (the true 0.0.0.0/0 network), not the packed address.
         var masked = len == 0 ? 0u : packed & (0xFFFFFFFFu << (32 - len));
         prefix = masked;
         length = len;
         return true;
+    }
+
+    private static bool TryParseCanonicalIpv4(ReadOnlySpan<char> text, out uint packed)
+    {
+        packed = 0;
+        var octets = 0;
+        uint value = 0;
+        while (true)
+        {
+            var dot = text.IndexOf('.');
+            var part = dot < 0 ? text : text[..dot];
+            if (part.Length is 0 or > 3)
+                return false;
+            if (part.Length > 1 && part[0] == '0')
+                return false;
+
+            uint octet = 0;
+            for (var i = 0; i < part.Length; i++)
+            {
+                var c = part[i];
+                if (c is < '0' or > '9')
+                    return false;
+                octet = octet * 10 + (uint)(c - '0');
+            }
+            if (octet > 255)
+                return false;
+
+            value = (value << 8) | octet;
+            if (++octets > 4)
+                return false;
+            if (dot < 0)
+            {
+                if (octets != 4) return false;
+                packed = value;
+                return true;
+            }
+            text = text[(dot + 1)..];
+        }
     }
 
     /// <summary>
