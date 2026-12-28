@@ -17,6 +17,9 @@ public sealed class BgpFrameChannel : IDisposable
 {
     private readonly IBgpConnection _connection;
     private readonly SemaphoreSlim _sendLock = new(1, 1);
+    // Single-reader receive buffer (4096 bytes = BGP max frame size): eliminates two ArrayPool
+    // rent/return cycles and a 19-byte header copy on every inbound BGP message.
+    private readonly byte[] _receiveBuffer = new byte[BgpConstants.MaxMessageSize];
 
     // Set before _sendLock.Dispose() — SemaphoreSlim.Dispose never wakes queued waiters, so sends
     // parked on _sendLock race their wait against this signal and unwind as "not sent" instead of
@@ -49,48 +52,30 @@ public sealed class BgpFrameChannel : IDisposable
     /// </summary>
     public async Task<BgpMessage> ReceiveMessageAsync(CancellationToken cancellationToken)
     {
-        var headerBuffer = ArrayPool<byte>.Shared.Rent(BgpConstants.MessageHeaderSize);
-        try
-        {
-            await _connection.ReadExactAsync(headerBuffer.AsMemory(0, BgpConstants.MessageHeaderSize), cancellationToken);
+        await _connection.ReadExactAsync(_receiveBuffer.AsMemory(0, BgpConstants.MessageHeaderSize), cancellationToken);
 
-            // RFC 4271 §6.1: validate the 16-byte Marker BEFORE inspecting Length — on a
-            // desynchronized stream, bytes 16..17 are garbage and checking Length first either
-            // misreports Bad Message Length (1/2) instead of Connection Not Synchronized (1/1) or
-            // blocks waiting for a bogus payload length.
-            if (!headerBuffer.AsSpan(0, BgpConstants.MarkerSize).SequenceEqual(BgpConstants.Marker))
-                throw new BgpParseException("Invalid BGP marker",
-                    subErrorCode: BgpConstants.SubError.ConnectionNotSynchronized);
+        // RFC 4271 §6.1: validate the 16-byte Marker BEFORE inspecting Length — on a
+        // desynchronized stream, bytes 16..17 are garbage and checking Length first either
+        // misreports Bad Message Length (1/2) instead of Connection Not Synchronized (1/1) or
+        // blocks waiting for a bogus payload length.
+        if (!_receiveBuffer.AsSpan(0, BgpConstants.MarkerSize).SequenceEqual(BgpConstants.Marker))
+            throw new BgpParseException("Invalid BGP marker",
+                subErrorCode: BgpConstants.SubError.ConnectionNotSynchronized);
 
-            var length = BgpMessageReader.GetMessageLength(headerBuffer);
-            if (length is < BgpConstants.MinMessageSize or > BgpConstants.MaxMessageSize)
-                // RFC 4271 §6.1: Bad Message Length, with the erroneous Length in the Data field.
-                // ErrorCode stays null so this remains a fixed-header failure: callers must not
-                // treat it as withdraw-able because the payload has not been read yet.
-                throw new BgpParseException($"Invalid message length: {length}",
-                    subErrorCode: BgpConstants.SubError.BadMessageLength,
-                    notificationData: [(byte)(length >> 8), (byte)length]);
+        var length = BgpMessageReader.GetMessageLength(_receiveBuffer);
+        if (length is < BgpConstants.MinMessageSize or > BgpConstants.MaxMessageSize)
+            // RFC 4271 §6.1: Bad Message Length, with the erroneous Length in the Data field.
+            // ErrorCode stays null so this remains a fixed-header failure: callers must not
+            // treat it as withdraw-able because the payload has not been read yet.
+            throw new BgpParseException($"Invalid message length: {length}",
+                subErrorCode: BgpConstants.SubError.BadMessageLength,
+                notificationData: [(byte)(length >> 8), (byte)length]);
 
-            var payloadSize = length - BgpConstants.MessageHeaderSize;
-            var messageBuffer = ArrayPool<byte>.Shared.Rent(length);
-            try
-            {
-                Array.Copy(headerBuffer, messageBuffer, BgpConstants.MessageHeaderSize);
+        var payloadSize = length - BgpConstants.MessageHeaderSize;
+        if (payloadSize > 0)
+            await _connection.ReadExactAsync(_receiveBuffer.AsMemory(BgpConstants.MessageHeaderSize, payloadSize), cancellationToken);
 
-                if (payloadSize > 0)
-                    await _connection.ReadExactAsync(messageBuffer.AsMemory(BgpConstants.MessageHeaderSize, payloadSize), cancellationToken);
-
-                return BgpMessageReader.ReadMessage(messageBuffer.AsSpan(0, length));
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(messageBuffer);
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(headerBuffer);
-        }
+        return BgpMessageReader.ReadMessage(_receiveBuffer.AsSpan(0, length));
     }
 
     /// <summary>
@@ -100,9 +85,18 @@ public sealed class BgpFrameChannel : IDisposable
     /// <see cref="IOException"/> from transport failures so callers can tear down a dead or
     /// poisoned stream.
     /// </summary>
-    public async Task<bool> SendMessageAsync(BgpMessage message, CancellationToken ct = default)
+    public Task<bool> SendMessageAsync(BgpMessage message, CancellationToken ct = default) =>
+        SendMessageCoreAsync(message, precomputedBufferSize: null, ct);
+
+    internal Task<bool> SendMessageAsync(BgpMessage message, int precomputedBufferSize, CancellationToken ct = default) =>
+        SendMessageCoreAsync(message, precomputedBufferSize, ct);
+
+    private async Task<bool> SendMessageCoreAsync(BgpMessage message, int? precomputedBufferSize, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(message);
+
+        if (_sendLockDisposed.Task.IsCompleted || Volatile.Read(ref _disposed) != 0)
+            return false;
 
         Task waitTask;
         try
@@ -149,6 +143,9 @@ public sealed class BgpFrameChannel : IDisposable
 
         try
         {
+            if (_sendLockDisposed.Task.IsCompleted || Volatile.Read(ref _disposed) != 0)
+                return false;
+
             // Hard RFC 4271 §4.5 / §8.1 barrier: once a NOTIFICATION enters the wire path, no
             // subsequent UPDATE, KEEPALIVE, or second NOTIFICATION may be written.
             if (Volatile.Read(ref _terminalNotificationSent) != 0)
@@ -157,7 +154,7 @@ public sealed class BgpFrameChannel : IDisposable
             if (message is BgpNotificationMessage)
                 Volatile.Write(ref _terminalNotificationSent, 1);
 
-            var bufferSize = BgpMessageWriter.GetBufferSize(message);
+            var bufferSize = precomputedBufferSize ?? BgpMessageWriter.GetBufferSize(message);
             var buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
             try
             {

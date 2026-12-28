@@ -20,6 +20,9 @@ public sealed class SocketBgpConnection : IBgpConnection
     private readonly int _sendTimeoutMs;
     private readonly Socket _socket;
     private readonly NetworkStream _stream;
+    // Reusable single-writer timeout CTS: BgpFrameChannel serializes all writes per connection,
+    // so reusing one CTS with TryReset() avoids allocating a linked CTS + TimerQueueTimer on every frame.
+    private CancellationTokenSource? _reusableTimeoutCts;
     private int _disposed;
     private int _sendFaulted;
 
@@ -34,6 +37,9 @@ public sealed class SocketBgpConnection : IBgpConnection
             throw new ArgumentOutOfRangeException(nameof(sendTimeoutMs), sendTimeoutMs, "Send timeout must be positive.");
 
         _socket = socket;
+        try { _socket.NoDelay = true; }
+        catch (SocketException) { /* non-TCP or unsupported socket option */ }
+        catch (ObjectDisposedException) { }
         _sendTimeoutMs = sendTimeoutMs;
         _stream = new NetworkStream(_socket, ownsSocket: true);
     }
@@ -57,11 +63,23 @@ public sealed class SocketBgpConnection : IBgpConnection
         if (Volatile.Read(ref _sendFaulted) == 1)
             throw new IOException("Connection is unusable — a previous send was aborted mid-frame");
 
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutCts.CancelAfter(_sendTimeoutMs);
+        CancellationTokenSource? linkedCts = null;
+        CancellationTokenSource activeCts;
+        if (cancellationToken.CanBeCanceled)
+        {
+            linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            linkedCts.CancelAfter(_sendTimeoutMs);
+            activeCts = linkedCts;
+        }
+        else
+        {
+            activeCts = _reusableTimeoutCts ??= new CancellationTokenSource();
+            activeCts.CancelAfter(_sendTimeoutMs);
+        }
+
         try
         {
-            await _stream.WriteAsync(buffer, timeoutCts.Token);
+            await _stream.WriteAsync(buffer, activeCts.Token);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -72,6 +90,18 @@ public sealed class SocketBgpConnection : IBgpConnection
         {
             Volatile.Write(ref _sendFaulted, 1);
             throw new IOException($"Send timed out after {_sendTimeoutMs} ms — peer is not reading (TCP zero window)");
+        }
+        finally
+        {
+            if (linkedCts is not null)
+            {
+                linkedCts.Dispose();
+            }
+            else if (!activeCts.TryReset())
+            {
+                activeCts.Dispose();
+                _reusableTimeoutCts = null;
+            }
         }
     }
 
@@ -100,7 +130,8 @@ public sealed class SocketBgpConnection : IBgpConnection
     public void Dispose()
     {
         if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+        _reusableTimeoutCts?.Dispose();
+        _reusableTimeoutCts = null;
         _stream.Dispose();
-        _socket.Dispose();
     }
 }
